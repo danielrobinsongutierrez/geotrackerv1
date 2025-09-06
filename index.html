@@ -1,0 +1,372 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <title>GeoTracker - Seguimiento en Tiempo Real</title>
+    <link rel="manifest" href="manifest.json">
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+    <style>
+        /* [El CSS permanece igual] */
+    </style>
+</head>
+<body>
+    <div class="container">
+        <div class="header">
+            <h1><i class="fas fa-map-marker-alt"></i> GeoTracker</h1>
+            <p>Seguimiento de posición en tiempo real</p>
+        </div>
+        <div class="status-card">
+            <h3><span class="status-indicator" id="statusIndicator"></span> Estado: <span id="statusText">Inactivo</span></h3>
+            <p id="statusDetails">Presiona "Iniciar Seguimiento" para comenzar</p>
+        </div>
+        <div class="location-info">
+            <h3><i class="fas fa-location-arrow"></i> Ubicación Actual</h3>
+            <div class="coord">
+                <span>Latitud:</span>
+                <span id="latitude">--</span>
+            </div>
+            <div class="coord">
+                <span>Longitud:</span>
+                <span id="longitude">--</span>
+            </div>
+            <div class="coord">
+                <span>Precisión:</span>
+                <span id="accuracy">--</span>
+            </div>
+            <div class="coord">
+                <span>Velocidad:</span>
+                <span id="speed">--</span>
+            </div>
+        </div>
+        <div class="progress-container">
+            <h3>Progreso de Registro (Última hora)</h3>
+            <div class="progress-bar">
+                <div class="progress" id="progressBar"></div>
+            </div>
+            <p id="progressText">0/60 registros guardados</p>
+        </div>
+        <div class="controls">
+            <button class="btn btn-start" id="startBtn">
+                <i class="fas fa-play"></i> Iniciar Seguimiento
+            </button>
+            <button class="btn btn-stop" id="stopBtn" disabled>
+                <i class="fas fa-stop"></i> Detener
+            </button>
+        </div>
+        <div class="history">
+            <h3><i class="fas fa-history"></i> Historial Reciente</h3>
+            <div id="historyList">
+                <p style="text-align: center; opacity: 0.7;">No hay registros aún</p>
+            </div>
+        </div>
+    </div>
+    <div class="footer">
+        <p>Desarrollado con <i class="fas fa-heart" style="color: #ff4757;"></i> para seguimiento geográfico</p>
+        <p><a href="#">Política de Privacidad</a> | <a href="#">Términos de Uso</a></p>
+    </div>
+    <div class="notification" id="notification"></div>
+    
+    <!-- Firebase SDK -->
+    <script src="https://www.gstatic.com/firebasejs/9.15.0/firebase-app-compat.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/9.15.0/firebase-firestore-compat.js"></script>
+    
+    <script>
+        // Configuración de Firebase
+        const firebaseConfig = {
+            apiKey: "AIzaSyCZ5HMbSWJ5oFdkiQykjMWKaKkYLKTh3Yg",
+            authDomain: "geotracker-721aa.firebaseapp.com",
+            projectId: "geotracker-721aa",
+            storageBucket: "geotracker-721aa.firebasestorage.app",
+            messagingSenderId: "488625838896",
+            appId: "1:488625838896:web:fec02149866953451a06f5",
+            measurementId: "G-EP4BQBK10X"
+        };
+
+        // Inicializar Firebase
+        firebase.initializeApp(firebaseConfig);
+        const db = firebase.firestore();
+        const positionsCollection = db.collection('positions');
+
+        // Variables globales
+        let watchId = null;
+        let intervalId = null;
+        let lastPosition = null;
+        let savedPositions = 0;
+        let maxPositions = 60; // 60 minutos = 1 hora
+        let isTracking = false;
+
+        // Elementos del DOM
+        const startBtn = document.getElementById('startBtn');
+        const stopBtn = document.getElementById('stopBtn');
+        const statusIndicator = document.getElementById('statusIndicator');
+        const statusText = document.getElementById('statusText');
+        const statusDetails = document.getElementById('statusDetails');
+        const latitudeEl = document.getElementById('latitude');
+        const longitudeEl = document.getElementById('longitude');
+        const accuracyEl = document.getElementById('accuracy');
+        const speedEl = document.getElementById('speed');
+        const progressBar = document.getElementById('progressBar');
+        const progressText = document.getElementById('progressText');
+        const historyList = document.getElementById('historyList');
+        const notification = document.getElementById('notification');
+
+        // Función para mostrar notificaciones
+        function showNotification(message, isError = false) {
+            notification.textContent = message;
+            notification.classList.add('show');
+            if (isError) notification.classList.add('error');
+            
+            setTimeout(() => {
+                notification.classList.remove('show');
+                notification.classList.remove('error');
+            }, 3000);
+        }
+
+        // Función para calcular distancia entre dos coordenadas (Haversine)
+        function calculateDistance(lat1, lon1, lat2, lon2) {
+            const R = 6371; // Radio de la Tierra en km
+            const dLat = deg2rad(lat2 - lat1);
+            const dLon = deg2rad(lon2 - lon1);
+            const a = 
+                Math.sin(dLat/2) * Math.sin(dLat/2) +
+                Math.cos(deg2rad(lat1)) * Math.cos(deg2rad(lat2)) * 
+                Math.sin(dLon/2) * Math.sin(dLon/2);
+            const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a)); 
+            const distance = R * c; // Distancia en km
+            return distance * 1000; // Convertir a metros
+        }
+
+        function deg2rad(deg) {
+            return deg * (Math.PI/180);
+        }
+
+        // Función para guardar posición en Firebase
+        async function savePosition(position) {
+            try {
+                // Verificar si ha cambiado más de 10 metros respecto a la última posición
+                if (lastPosition) {
+                    const distance = calculateDistance(
+                        lastPosition.coords.latitude,
+                        lastPosition.coords.longitude,
+                        position.coords.latitude,
+                        position.coords.longitude
+                    );
+                    
+                    if (distance < 10) {
+                        console.log("Posición no ha cambiado significativamente. Distancia:", distance.toFixed(2), "metros");
+                        return;
+                    }
+                }
+
+                // Guardar en Firestore
+                await positionsCollection.add({
+                    latitude: position.coords.latitude,
+                    longitude: position.coords.longitude,
+                    accuracy: position.coords.accuracy,
+                    speed: position.coords.speed || 0,
+                    timestamp: firebase.firestore.FieldValue.serverTimestamp()
+                });
+
+                lastPosition = position;
+                savedPositions++;
+                
+                // Actualizar UI
+                updateProgress();
+                addToHistory(position);
+                
+                // Reiniciar después de 60 registros
+                if (savedPositions >= maxPositions) {
+                    await resetPositions();
+                }
+                
+                showNotification("Posición guardada correctamente");
+            } catch (error) {
+                console.error("Error al guardar posición:", error);
+                showNotification("Error al guardar posición: " + error.message, true);
+            }
+        }
+
+        // Función para reiniciar las posiciones después de una hora
+        async function resetPositions() {
+            try {
+                // Obtener todas las posiciones
+                const snapshot = await positionsCollection.get();
+                
+                // Eliminar todas las posiciones
+                const batch = db.batch();
+                snapshot.docs.forEach(doc => {
+                    batch.delete(doc.ref);
+                });
+                await batch.commit();
+                
+                savedPositions = 0;
+                lastPosition = null;
+                updateProgress();
+                showNotification("Historial reiniciado. Comenzando nuevo ciclo.");
+            } catch (error) {
+                console.error("Error al reiniciar posiciones:", error);
+                showNotification("Error al reiniciar historial: " + error.message, true);
+            }
+        }
+
+        // Función para actualizar la barra de progreso
+        function updateProgress() {
+            const progress = (savedPositions / maxPositions) * 100;
+            progressBar.style.width = `${progress}%`;
+            progressText.textContent = `${savedPositions}/${maxPositions} registros guardados`;
+        }
+
+        // Función para agregar al historial visible
+        function addToHistory(position) {
+            const time = new Date().toLocaleTimeString();
+            const historyItem = document.createElement('div');
+            historyItem.className = 'history-item';
+            historyItem.innerHTML = `
+                <div class="time">${time}</div>
+                <div>Lat: ${position.coords.latitude.toFixed(6)}, Lng: ${position.coords.longitude.toFixed(6)}</div>
+                <div>Precisión: ±${position.coords.accuracy.toFixed(1)}m | Vel: ${(position.coords.speed || 0).toFixed(1)} m/s</div>
+            `;
+            
+            // Insertar al principio
+            if (historyList.firstChild && historyList.firstChild.tagName === 'P') {
+                historyList.innerHTML = '';
+            }
+            historyList.insertBefore(historyItem, historyList.firstChild);
+            
+            // Limitar a 10 elementos visibles
+            while (historyList.children.length > 10) {
+                historyList.removeChild(historyList.lastChild);
+            }
+        }
+
+        // Función para actualizar la posición en la UI
+        function updatePosition(position) {
+            latitudeEl.textContent = position.coords.latitude.toFixed(6);
+            longitudeEl.textContent = position.coords.longitude.toFixed(6);
+            accuracyEl.textContent = `±${position.coords.accuracy.toFixed(1)}m`;
+            speedEl.textContent = position.coords.speed ? `${(position.coords.speed * 3.6).toFixed(1)} km/h` : 'N/A';
+        }
+
+        // Función para manejar errores de geolocalización
+        function handleGeoError(error) {
+            let message = "Error de geolocalización: ";
+            switch(error.code) {
+                case error.PERMISSION_DENIED:
+                    message += "Permiso denegado por el usuario.";
+                    break;
+                case error.POSITION_UNAVAILABLE:
+                    message += "Información de posición no disponible.";
+                    break;
+                case error.TIMEOUT:
+                    message += "Tiempo de espera agotado.";
+                    break;
+                default:
+                    message += "Error desconocido.";
+                    break;
+            }
+            showNotification(message, true);
+            stopTracking();
+        }
+
+        // Función para iniciar el seguimiento
+        function startTracking() {
+            if (!navigator.geolocation) {
+                showNotification("La geolocalización no es compatible con este dispositivo.", true);
+                return;
+            }
+
+            // Solicitar permisos de ubicación
+            navigator.geolocation.getCurrentPosition(
+                (position) => {
+                    isTracking = true;
+                    startBtn.disabled = true;
+                    stopBtn.disabled = false;
+                    statusIndicator.classList.add('active');
+                    statusText.textContent = "Activo";
+                    statusDetails.textContent = "Registrando posición cada minuto";
+                    
+                    // Actualizar posición inicial
+                    updatePosition(position);
+                    
+                    // Configurar watchPosition para actualizaciones en tiempo real
+                    watchId = navigator.geolocation.watchPosition(
+                        updatePosition,
+                        handleGeoError,
+                        {
+                            enableHighAccuracy: true,
+                            timeout: 10000,
+                            maximumAge: 0
+                        }
+                    );
+                    
+                    // Configurar intervalo para guardar posiciones cada minuto
+                    intervalId = setInterval(() => {
+                        navigator.geolocation.getCurrentPosition(
+                            savePosition,
+                            handleGeoError,
+                            {
+                                enableHighAccuracy: true,
+                                timeout: 10000,
+                                maximumAge: 0
+                            }
+                        );
+                    }, 60000); // 60000ms = 1 minuto
+                    
+                    showNotification("Seguimiento iniciado correctamente");
+                },
+                handleGeoError,
+                {
+                    enableHighAccuracy: true,
+                    timeout: 10000,
+                    maximumAge: 0
+                }
+            );
+        }
+
+        // Función para detener el seguimiento
+        function stopTracking() {
+            if (watchId !== null) {
+                navigator.geolocation.clearWatch(watchId);
+                watchId = null;
+            }
+            
+            if (intervalId !== null) {
+                clearInterval(intervalId);
+                intervalId = null;
+            }
+            
+            isTracking = false;
+            startBtn.disabled = false;
+            stopBtn.disabled = true;
+            statusIndicator.classList.remove('active');
+            statusText.textContent = "Inactivo";
+            statusDetails.textContent = "Presiona 'Iniciar Seguimiento' para comenzar";
+            
+            showNotification("Seguimiento detenido");
+        }
+
+        // Event Listeners
+        startBtn.addEventListener('click', startTracking);
+        stopBtn.addEventListener('click', stopTracking);
+
+        // Service Worker para PWA
+        if ('serviceWorker' in navigator) {
+            window.addEventListener('load', () => {
+                navigator.serviceWorker.register('/service-worker.js')
+                    .then(registration => {
+                        console.log('Service Worker registrado con éxito:', registration);
+                    })
+                    .catch(error => {
+                        console.error('Error al registrar Service Worker:', error);
+                    });
+            });
+        }
+
+        // Solicitar permiso para notificaciones (opcional)
+        if ('Notification' in window && Notification.permission === 'default') {
+            Notification.requestPermission();
+        }
+    </script>
+</body>
+</html>
